@@ -49,6 +49,8 @@ type VisionResult = {
   ok: true;
   profile: 1 | 2;
   image_url: string;
+  image_width?: number;
+  image_height?: number;
   results: {
     model: string;
     status: keyof typeof VISION_LABELS;
@@ -56,6 +58,7 @@ type VisionResult = {
     http_status?: number;
     retry_after?: number;
     reply?: string;
+    meaning?: string | null;
     caption?: string | null;
   }[];
 };
@@ -68,9 +71,9 @@ function VisionReport({ result }: { result: VisionResult }) {
     <section className="mt-4 space-y-3" aria-label="Результаты проверки Vision">
       <p role="status" className="text-sm font-semibold text-ink">Vision подтверждён: {confirmed} из {result.results.length}</p>
       <div className="rounded-xl border border-line bg-tint p-3">
-        <p className="mb-2 text-xs text-muted">Для сравнения используется одна картинка. Код есть только на ней, не в тексте запроса.</p>
-        {/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(result.image_url) && (
-          <Image unoptimized src={result.image_url} alt="Тестовая картинка с кружкой, блокнотом, растением и кодом" width={480} height={300} className="h-auto w-full max-w-64 rounded-lg" />
+        <p className="mb-2 text-xs text-muted">Все модели получают один и тот же мем. Проверочный код нужен только для Vision, а не для оценки подписи.</p>
+        {/^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(result.image_url) && (
+          <Image unoptimized src={result.image_url} alt="Тестовое изображение и проверочный код" width={result.image_width ?? 480} height={result.image_height ?? 300} className="h-auto w-full max-w-sm rounded-lg" />
         )}
       </div>
       <ol className="space-y-2">
@@ -83,8 +86,9 @@ function VisionReport({ result }: { result: VisionResult }) {
             <p className={`mt-1 text-xs font-semibold ${model.status === "confirmed" ? "text-success" : "text-warning"}`}>
               {VISION_LABELS[model.status]}{model.http_status ? ` · HTTP ${model.http_status}` : ""}{model.retry_after ? ` · пауза API от ${model.retry_after} с` : ""}
             </p>
-            {model.caption && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink">{model.caption}</p>}
-            {model.reply && (model.caption ? (
+            {model.meaning && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink"><b>Как поняла мем:</b> {model.meaning}</p>}
+            {model.caption && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink"><b>Подпись:</b> {model.caption}</p>}
+            {model.reply && (model.caption || model.meaning ? (
               <details className="mt-2 text-xs text-muted">
                 <summary className="cursor-pointer">Полный ответ</summary>
                 <p className="mt-2 whitespace-pre-wrap break-words">{model.reply}</p>
