@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import Image from "next/image";
 import { Badge, Card, INPUT } from "@/components/ui";
 
 type Config = {
@@ -17,7 +18,8 @@ type Config = {
   timeout: number;
 };
 
-type TestResult = {
+type QuickTestResult = {
+  mode?: undefined;
   ok: boolean;
   profile: 1 | 2;
   model: string;
@@ -27,6 +29,73 @@ type TestResult = {
   post_id?: number;
   attempts?: { profile: number; model: string; status: string; error_type?: string }[];
 };
+
+const VISION_LABELS = {
+  confirmed: "Vision подтверждён",
+  unconfirmed: "Vision не подтверждён: код не совпал или не указан",
+  image_unsupported: "API не принимает изображение для этой модели",
+  rate_limited: "Лимит API (429)",
+  deferred: "Не отправлено: действует лимит API",
+  timeout: "Истекло время ожидания",
+  api_error: "Ошибка API",
+  network_error: "Ошибка соединения",
+  invalid_response: "Неожиданный формат ответа",
+  empty_reply: "Пустой ответ",
+  refused: "Модель отказалась отвечать",
+} as const;
+
+type VisionResult = {
+  mode: "vision_suite";
+  ok: true;
+  profile: 1 | 2;
+  image_url: string;
+  results: {
+    model: string;
+    status: keyof typeof VISION_LABELS;
+    elapsed_ms?: number;
+    http_status?: number;
+    retry_after?: number;
+    reply?: string;
+    caption?: string | null;
+  }[];
+};
+
+type TestResult = QuickTestResult | VisionResult;
+
+function VisionReport({ result }: { result: VisionResult }) {
+  const confirmed = result.results.filter((model) => model.status === "confirmed").length;
+  return (
+    <section className="mt-4 space-y-3" aria-label="Результаты проверки Vision">
+      <p role="status" className="text-sm font-semibold text-ink">Vision подтверждён: {confirmed} из {result.results.length}</p>
+      <div className="rounded-xl border border-line bg-tint p-3">
+        <p className="mb-2 text-xs text-muted">Для сравнения используется одна картинка. Код есть только на ней, не в тексте запроса.</p>
+        {/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(result.image_url) && (
+          <Image unoptimized src={result.image_url} alt="Тестовая картинка с кружкой, блокнотом, растением и кодом" width={480} height={300} className="h-auto w-full max-w-64 rounded-lg" />
+        )}
+      </div>
+      <ol className="space-y-2">
+        {result.results.map((model, index) => (
+          <li key={model.model} className="rounded-xl border border-line bg-tint p-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <span className="break-all text-sm font-semibold text-ink">{index + 1}. {model.model}</span>
+              {model.elapsed_ms !== undefined && <span className="text-xs tabular-nums text-muted">{(model.elapsed_ms / 1000).toFixed(1)} с</span>}
+            </div>
+            <p className={`mt-1 text-xs font-semibold ${model.status === "confirmed" ? "text-success" : "text-warning"}`}>
+              {VISION_LABELS[model.status]}{model.http_status ? ` · HTTP ${model.http_status}` : ""}{model.retry_after ? ` · пауза API от ${model.retry_after} с` : ""}
+            </p>
+            {model.caption && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink">{model.caption}</p>}
+            {model.reply && (model.caption ? (
+              <details className="mt-2 text-xs text-muted">
+                <summary className="cursor-pointer">Полный ответ</summary>
+                <p className="mt-2 whitespace-pre-wrap break-words">{model.reply}</p>
+              </details>
+            ) : <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink">{model.reply}</p>)}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -52,15 +121,16 @@ function keyState(initial: any, secondary = false) {
 }
 
 async function waitForTest(actionId: string): Promise<TestResult> {
-  for (let attempt = 0; attempt < 310; attempt += 1) {
-    await sleep(1000);
+  const deadline = Date.now() + 360_000;
+  while (Date.now() < deadline) {
+    await sleep(1500);
     const response = await fetch(`/api/dash/actions/${actionId}`);
     if (!response.ok) continue;
     const action = await response.json();
     if (action.status === "completed") return action.result as TestResult;
     if (action.status === "failed") throw new Error(action.error || "Проверка завершилась с ошибкой");
   }
-  throw new Error("Сервис не ответил за 5 минут. Проверьте журнал работы.");
+  throw new Error("Проверка заняла больше 6 минут. Проверьте журнал работы.");
 }
 
 export default function AiForm({ initial }: { initial: any }) {
@@ -144,7 +214,7 @@ export default function AiForm({ initial }: { initial: any }) {
     }
   }
 
-  async function runTest(profile: 1 | 2) {
+  async function runTest(profile: 1 | 2, vision = true) {
     if (dirty || testing) return;
     setTesting(profile);
     setTestErrors((current) => ({ ...current, [profile]: "" }));
@@ -154,13 +224,16 @@ export default function AiForm({ initial }: { initial: any }) {
       const response = await fetch("/api/dash/ai/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile, text: testText, ...(Number.isInteger(postId) && postId > 0 ? { post_id: postId } : {}) }),
+        body: JSON.stringify(vision
+          ? { profile, vision_suite: true }
+          : { profile, text: testText, ...(Number.isInteger(postId) && postId > 0 ? { post_id: postId } : {}) }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data?.error || `Ошибка ${response.status}`);
       if (!data?.action_id) throw new Error("Сервер не вернул номер проверки");
       const result = await waitForTest(data.action_id);
       if (!result?.ok) throw new Error("Сервис не подтвердил успешный ответ");
+      if (vision && result.mode !== "vision_suite") throw new Error("Сервис не вернул результаты проверки Vision");
       setTestResults((current) => ({ ...current, [profile]: result }));
     } catch (error: any) {
       setTestErrors((current) => ({ ...current, [profile]: error?.message ?? "Проверка не удалась" }));
@@ -194,11 +267,13 @@ export default function AiForm({ initial }: { initial: any }) {
             {keys[profile].configured && <label className="flex cursor-pointer items-center gap-2 text-muted"><input type="checkbox" checked={clearKeys[profile]} onChange={(e) => { const checked = e.target.checked; setClearKeys((current) => ({ ...current, [profile]: checked })); if (checked) setNewKeys((current) => ({ ...current, [profile]: "" })); }} />Удалить сохранённый ключ</label>}
           </div>
           <div className="border-t border-line pt-4">
-            <button type="button" onClick={() => runTest(profile)} disabled={dirty || testing !== null || !keys[profile].configured} className="button-secondary disabled:cursor-not-allowed disabled:opacity-50">{testing === profile ? "Ждём ответ сервиса…" : `Проверить профиль ${profile}`}</button>
+            <button type="button" onClick={() => runTest(profile)} disabled={dirty || testing !== null || !keys[profile].configured} className="button-secondary disabled:cursor-not-allowed disabled:opacity-50">{testing === profile ? "Проверка выполняется…" : `Проверить Vision · профиль ${profile}`}</button>
+            <p className="mt-2 text-xs text-muted">Проверяет все модели сверху вниз, по одному запросу с паузой 3 секунды. При лимите API пауза дольше.</p>
             {dirty && <p className="mt-2 text-xs text-warning">Сначала сохраните изменения — тест всегда использует сохранённые настройки.</p>}
             {!dirty && !keys[profile].configured && <p className="mt-2 text-xs text-warning">Сначала добавьте и сохраните ключ.</p>}
             {testError && <div role="alert" className="mt-3 rounded-lg border border-danger-line bg-danger-tint p-3 text-xs text-danger">{testError}</div>}
-            {result && <div role="status" className="mt-3 rounded-lg border border-success-line bg-success-tint p-3 text-xs text-success"><div className="flex flex-wrap gap-2"><Badge v="completed">Профиль {result.profile}</Badge><span>{result.model}</span><span>{result.elapsed_ms} мс</span>{result.image_attached && <span>· изображение приложено</span>}</div><div className="mt-3 whitespace-pre-wrap leading-5 text-ink">{result.reply}</div>{result.attempts && <ul className="mt-3 space-y-1 text-muted">{result.attempts.map((attempt, index) => <li key={index}>{attempt.model}: {attempt.status === "completed" ? "ответ получен" : "ошибка — проверена следующая модель"}</li>)}</ul>}</div>}
+            {result?.mode === "vision_suite" && <VisionReport result={result} />}
+            {result && result.mode !== "vision_suite" && <div role="status" className="mt-3 rounded-lg border border-success-line bg-success-tint p-3 text-xs text-success"><div className="flex flex-wrap gap-2"><Badge v="completed">Быстрая проба</Badge><span>{result.model}</span><span>{result.elapsed_ms} мс</span>{result.image_attached && <span>· изображение приложено</span>}</div><div className="mt-3 whitespace-pre-wrap leading-5 text-ink">{result.reply}</div></div>}
           </div>
         </div>
       </Card>
@@ -211,7 +286,7 @@ export default function AiForm({ initial }: { initial: any }) {
         <div className="grid gap-4 md:grid-cols-2">
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-tint p-4 text-sm text-ink"><input className="mt-0.5 accent-accent" type="checkbox" checked={config.enabled} onChange={(e) => update("enabled", e.target.checked)} /><span><b className="block">Использовать нейросеть</b><span className="mt-1 block text-xs leading-5 text-muted">Бот улучшает подпись перед публикацией.</span></span></label>
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-tint p-4 text-sm text-ink"><input className="mt-0.5 accent-accent" type="checkbox" checked={config.required} onChange={(e) => update("required", e.target.checked)} /><span><b className="block">Не публиковать при ошибке AI</b><span className="mt-1 block text-xs leading-5 text-muted">Защищает канал от публикации исходного текста, если AI не ответил.</span></span></label>
-          <fieldset className="rounded-xl border border-line bg-tint p-4 md:col-span-2"><legend className="px-1 text-xs font-semibold text-muted">С какого профиля начинать</legend><div className="mt-1 flex flex-wrap gap-3">{([1, 2] as const).map((profile) => <label key={profile} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-3 text-sm ${config.activeProfile === profile ? "border-line-strong bg-selected text-accent" : "border-line text-muted"}`}><input type="radio" name="active-profile" checked={config.activeProfile === profile} onChange={() => update("activeProfile", profile)} />Профиль {profile}</label>)}</div><p className="mt-2 text-xs text-muted">Сначала модели выбранного профиля сверху вниз, затем модели второго. Для каждой публикации порядок начинается заново; первый успешный ответ завершает проверку.</p></fieldset>
+          <fieldset className="rounded-xl border border-line bg-tint p-4 md:col-span-2"><legend className="px-1 text-xs font-semibold text-muted">С какого профиля начинать</legend><div className="mt-1 flex flex-wrap gap-3">{([1, 2] as const).map((profile) => <label key={profile} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-3 text-sm ${config.activeProfile === profile ? "border-line-strong bg-selected text-accent" : "border-line text-muted"}`}><input type="radio" name="active-profile" checked={config.activeProfile === profile} onChange={() => update("activeProfile", profile)} />Профиль {profile}</label>)}</div><p className="mt-2 text-xs text-muted">Для каждой публикации бот начинает с первой модели выбранного профиля. Если включены запасные варианты, бот пробует остальные модели по порядку, затем другой настроенный профиль. Первый удачный ответ останавливает цепочку.</p></fieldset>
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-tint p-4 md:col-span-2 text-sm text-ink"><input type="checkbox" className="mt-1 accent-accent" checked={config.fallbackEnabled} onChange={(e) => update("fallbackEnabled", e.target.checked)} /><span><b className="block">Автоматически пробовать запасные модели и второй профиль</b><span className="field-help">При ошибке подключения, лимите, пустом ответе или отказе. Отключённая опция оставляет только первую модель выбранного профиля. Используются лишь указанные вами модели; тарифы определяет AI-сервис.</span></span></label>
           <label className="field-label">Лимит времени одной попытки, секунд<input type="number" min={5} max={300} value={config.timeout} onChange={(e) => update("timeout", Number(e.target.value))} className={INPUT} /><span className="field-help">От 5 до 300 секунд. Вся цепочка ограничена 5 минутами: при большом лимите время делится между моделями. Ошибка всех вариантов обрабатывается настройкой «Не публиковать при ошибке AI».</span></label>
           <label className="field-label md:col-span-2">Инструкция для нейросети<textarea rows={6} value={config.prompt} onChange={(e) => update("prompt", e.target.value)} className={INPUT} /><span className="field-help">Опишите стиль, длину и правила для новых подписей.</span></label>
@@ -220,12 +295,17 @@ export default function AiForm({ initial }: { initial: any }) {
 
       <div className="grid gap-5 xl:grid-cols-2">{profileCard(1)}{profileCard(2)}</div>
 
-      <Card title="Данные для проверки" description="Проверка ничего не публикует и не меняет активный профиль. Кнопка проверяет только модели своего профиля, чтобы ошибка не скрывалась ответом другого сервиса. Можно добавить номер поста для проверки изображения.">
+      <details className="rounded-xl border border-line bg-tint p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-ink">Быстрая проба с другим текстом или постом</summary>
+        <p className="my-3 text-xs text-muted">Останавливается на первом удачном ответе внутри профиля. Полную проверку Vision запускайте кнопкой в карточке профиля.</p>
         <div className="grid gap-4 md:grid-cols-[1fr_220px]">
           <label className="field-label">Пробный текст<input value={testText} onChange={(e) => setTestText(e.target.value)} className={INPUT} /></label>
           <label className="field-label">Номер поста с изображением <span className="field-help">Необязательно</span><input type="number" min={1} step={1} value={testPostId} onChange={(e) => setTestPostId(e.target.value)} placeholder="Например: 42" className={INPUT} /></label>
         </div>
-      </Card>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {([1, 2] as const).map((profile) => <button key={profile} type="button" onClick={() => runTest(profile, false)} disabled={dirty || testing !== null || !keys[profile].configured} className="button-secondary disabled:opacity-50">Проба профиля {profile}</button>)}
+        </div>
+      </details>
 
       <div className="surface sticky bottom-3 z-20 flex flex-wrap items-center gap-3 p-4">
         <button disabled={busy || !dirty} className="button-primary disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Сохраняем…" : dirty ? "Сохранить настройки" : "Изменения сохранены"}</button>
