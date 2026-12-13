@@ -29,6 +29,16 @@ const NETWORK_STATUS_LABELS: Record<string, string> = {
 };
 function statusLabel(value?: string | null) { return value ? (NETWORK_STATUS_LABELS[value] ?? value.replaceAll("_", " ")) : "—"; }
 
+function reactionError(error: string) {
+  if (error.includes("ChannelPrivateError")) {
+    return error.includes("JoinChannelRequest")
+      ? "Telegram не разрешил этому аккаунту вступить в канал. Проверьте доступ и список заблокированных в канале."
+      : "У этого аккаунта нет доступа к каналу. Проверьте права в Telegram.";
+  }
+  if (error.includes("FrozenMethodInvalidError")) return "Telegram ограничил действия аккаунта. Проверьте его статус в приложении.";
+  return error;
+}
+
 export default function NetworkChannelsForm({ initial }: { initial: Payload }) {
   const [data, setData] = useState<Payload>(initial);
   const [drafts, setDrafts] = useState<Record<string, Draft>>(() => Object.fromEntries(initial.items.map((item) => [item.id, toDraft(item)])));
@@ -111,7 +121,7 @@ export default function NetworkChannelsForm({ initial }: { initial: Payload }) {
               {item.id === "weekly" && <>
                 <label className="field-label">Минимум постов в день<input type="number" min={1} value={draft.min_posts ?? 1} onChange={(e) => update(item.id, "min_posts", Number(e.target.value))} className={INPUT} /></label>
                 <label className="field-label">Максимум постов в день<input type="number" min={1} value={draft.max_posts ?? 3} onChange={(e) => update(item.id, "max_posts", Number(e.target.value))} className={INPUT} /></label>
-                <label className="field-label md:col-span-2">Текст подписи<input value={draft.caption_text ?? ""} onChange={(e) => update(item.id, "caption_text", e.target.value)} className={INPUT} /></label>
+                <label className="field-label md:col-span-2">Текст ссылки под постом<input value={draft.caption_text ?? ""} onChange={(e) => update(item.id, "caption_text", e.target.value)} className={INPUT} /><span className="field-help">Над ссылкой появится короткая фраза про аниме. Модели из раздела «Нейросеть» работают по очереди, по превью или тексту. Если AI недоступен, бот возьмёт готовую фразу. В режиме обязательного AI публикация подождёт ответа модели.</span></label>
                 <label className="field-label">Ссылка в подписи<input type="url" value={draft.caption_url ?? ""} onChange={(e) => update(item.id, "caption_url", e.target.value)} className={INPUT} /></label>
                 <label className="field-label">ID кастомного эмодзи<input inputMode="numeric" value={draft.emoji_id ?? ""} onChange={(e) => update(item.id, "emoji_id", e.target.value)} className={`${INPUT} font-mono`} /><span className="field-help">Сохраняется как строка без потери цифр.</span></label>
               </>}
@@ -124,7 +134,8 @@ export default function NetworkChannelsForm({ initial }: { initial: Payload }) {
                 const selectionBlocked = !account.enabled && !selected;
                 return <label key={account.id} className={`rounded-xl border p-3 ${selectionBlocked ? "cursor-not-allowed border-line opacity-60" : "cursor-pointer border-line"}`}>
                   <div className="flex gap-3"><input className="mt-1 accent-accent" type="checkbox" disabled={selectionBlocked} checked={selected} onChange={(e) => toggleAccount(item.id, account.id, e.target.checked)} /><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-ink"><span>{account.display_name}</span><span className="font-mono text-xs font-normal text-subtle">{account.phone_mask}</span>{!account.enabled && <Badge v="skipped">Отключён</Badge>}</div>
-                    {account.enabled && draft.account_ids.includes(account.id) && <div className="mt-2 grid gap-1 text-[11px] text-subtle"><span>Последняя проверка: {formatDate(binding?.last_run_at)}</span><span>Следующая проверка: {formatDate(binding?.next_run_at)}</span>{binding?.status && <span>Статус: {statusLabel(binding.status)}</span>}{binding?.last_error && <span className="text-danger">Ошибка: {binding.last_error}</span>}</div>}
+                    {!account.enabled && binding?.last_error?.includes("FrozenMethodInvalidError") && <p className="mt-2 text-xs text-danger">{reactionError(binding.last_error)}</p>}
+                    {account.enabled && selected && <div className="mt-2 grid gap-1 text-[11px] text-subtle"><span>Последняя проверка: {formatDate(binding?.last_run_at)}</span><span>Следующая проверка: {formatDate(binding?.next_run_at)}</span>{binding?.status && <span>Статус: {statusLabel(binding.status)}</span>}{binding?.last_error && <span className="break-words text-danger">{reactionError(binding.last_error)}</span>}</div>}
                   </div></div>
                 </label>;
               })}</div>{!data.accounts.length && <p className="mt-2 text-xs text-warning">Сначала добавьте аккаунты на странице «Аккаунты для актива».</p>}</div>
